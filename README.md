@@ -641,3 +641,9 @@ Numbers are from the reference board, compared with the same board routed by han
   the way a person would, with blocks grouped and connectors and modules
   where they must be, is the next big piece. It would let the tool start from a
   schematic, not a placed board.
+
+---
+
+## License
+
+MIT, see [LICENSE](LICENSE).
