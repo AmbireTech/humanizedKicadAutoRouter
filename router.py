@@ -553,11 +553,15 @@ class Router:
             slack = jc["gap"] / 2 - rule.width / 2 - clr
             if slack < 0:
                 continue
-            ax, ay = jc["origin"]
-            (ux, uy), (vx, vy) = jc["u"], jc["v"]
             lead = rule.width / 2 + clr + self.k.margin      # out past the pads' ends
-            p = lambda vv: (ax + jc["uc"] * ux + vv * vx, ay + jc["uc"] * uy + vv * vy)
-            cwin, cells = self.sp.segMask(p(jc["v0"] - lead), p(jc["v1"] + lead), slack)
+            # the same few track widths ask again and again: each channel's cells are kept
+            cache = jc.setdefault("cells", {})
+            if (lead, slack) not in cache:
+                ax, ay = jc["origin"]
+                (ux, uy), (vx, vy) = jc["u"], jc["v"]
+                p = lambda vv: (ax + jc["uc"] * ux + vv * vx, ay + jc["uc"] * uy + vv * vy)
+                cache[lead, slack] = self.sp.segMask(p(jc["v0"] - lead), p(jc["v1"] + lead), slack)
+            cwin, cells = cache[lead, slack]
             c0, d0 = max(cwin[0], i0), max(cwin[1], j0)
             c1, d1 = min(cwin[2], i1), min(cwin[3], j1)
             if c1 <= c0 or d1 <= d0:
@@ -961,13 +965,14 @@ class Router:
         i0, j0, i1, j1 = win
         h, w = i1 - i0, j1 - j0
         escape = escape.astype(bool)
-        dAll = self.clearDist(nid, l, win, rule.clearance, nets=nets)
+        # every test below is against rW or less: the distances need only be exact that far
+        dAll = self.clearDist(nid, l, win, rule.clearance, nets=nets, need=rW)
         wide = dAll >= rW
         ok = wide | (neckZone & (dAll >= rN))
         soft = None
         if negotiate:
             # routes in the way will be ripped: judge width against fixed copper only
-            dFix = self.clearDist(nid, l, win, rule.clearance, fixedOnly=True, nets=nets)
+            dFix = self.clearDist(nid, l, win, rule.clearance, fixedOnly=True, nets=nets, need=rW)
             okFix = (dFix >= rW) | (neckZone & (dFix >= rN))
             soft = okFix & ~ok
             ok = okFix
@@ -982,7 +987,7 @@ class Router:
             if fl == l:
                 front |= cells
         if front.any():   # a keep-out: the track's edge, not its centre, stays out
-            ok &= edt(front) * g >= rule.width / 2 + m
+            ok &= edtNear(front, sp.capCells(rule.width / 2 + m)) * g >= rule.width / 2 + m
         ownBody = None
         if not plane:
             keep = self.bodyKeepFor(conn, l, win)
