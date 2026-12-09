@@ -301,10 +301,12 @@ class Space:
     def violations(self, net, layers, geom, clearance, isVia=False, drill=0.0, holeToHole=0.25,
                    holeClearance=0.2, ignore=(), local=()):
         """Exact clearance check of a would-be item against everything stored. local:
-        [(area, clearance)] the design rules set where either item touches the area (a
-        BGA's courtyard), in place of the net classes'."""
+        [(area, clearance, layers or None)] the design rules set where either item touches
+        the area (a BGA's courtyard, a rule area) on those layers, in place of the net
+        classes'."""
         reach = 0.6
-        near = [(a, c) for a, c in local if a.distance(geom) <= reach] if local else ()
+        near = [(a, c) for a, c, ls in local if (ls is None or set(ls) & set(layers))
+                and a.distance(geom) <= reach] if local else ()
         mine = [c for a, c in near if a.intersects(geom)]
         minx, miny, maxx, maxy = geom.bounds
 

@@ -87,6 +87,7 @@ Knobs worth knowing:
 | `topDiagonal` | `auto` | the top layer's main diagonal: `/`, `\` or `auto` |
 | `pairSkewMm` | 1.5 | length mismatch allowed in a differential pair with no skew rule of its own |
 | `signalWidth` | 0 | signal track width; 0 uses your Default net class |
+| `powerClasses` | (none) | your own net classes that carry power, as `CLASS=Power` or `CLASS=Rail`, comma-separated, e.g. `PWR=Power,VREF=Rail`; classes named `Power` and `Rail` always do |
 | `fatten` | `false` | `true`: power tracks are widened where there is room (2 mm down to 0.6 mm), each run to one width along all of it and no stub wider than its trunk; see [Power copper](#how-it-routes). `false`: power tracks keep their net class width, or the width the current from `--flows` needs |
 | `neckMm` | 0.5 | a power track narrows only this close to a pad of its own that is narrower than the track; anywhere else it keeps its width or the connection is reported unrouted |
 | `fanoutParts` | `caps-ics` | which ground pads get their own via: `all`; `caps-ics` (capacitors and multi-pin parts other than connectors; a resistor's, diode's or connector's ground pad takes the pour, and gets a via only when the pour misses it); or `none` (every ground pad takes the pour and stitching feeds the pour; the router draws no ground track). With `none`, a pad the pour misses after routing is listed in the log for you to decide; see `gndRepair`. Pads of other plane nets (a supply plane) always get their via, since nothing pours them on the outer layers |
@@ -158,10 +159,21 @@ check the following.
 2. **The `.kicad_pro` sits next to the board.** Net classes, their track
    widths, clearances and via sizes, and the net-class patterns all come from
    it. A `.kicad_dru` with custom rules is copied along and is honoured by the
-   final DRC. The router itself also reads two kinds of rule from it: a pair's
-   skew budget (see below), and the clearance a rule sets inside a part's
+   final DRC. The router itself also reads these rules from it: a pair's
+   skew budget (see below); the clearance a rule sets inside a part's
    courtyard (`insideCourtyard('U1')`, the usual way to let one track pass
-   between two balls of a fine-pitch BGA).
+   between two balls of a fine-pitch BGA); and the clearance a rule sets inside
+   a rule area you have drawn, for tighter spacing round a fine-pitch connector:
+
+   ```
+   (rule "J1 fanout"
+     (condition "A.intersectsArea('J1 fanout') || B.intersectsArea('J1 fanout')")
+     (constraint clearance (min 0.1mm)))
+   ```
+
+   The router keeps that spacing only inside the area, and the normal spacing
+   everywhere else. An area rule that also names a net class or net is left to
+   the final DRC; the log lists the ones it read (`clearance inside J1 fanout`).
 3. **4, 6, 8 or more copper layers.** An inner layer with a copper zone of
    yours on it is a plane; every other inner layer carries signals and power,
    like the outer layers. The log's `stack:` line shows what it assumed, for
@@ -217,10 +229,14 @@ check the following.
    power: a net in the default class whose name is a voltage or a rail
    (`+5V`, `V3_3`, `VBAT`, `VBUS_C`, `M2_3v3`, `VCC_IO`) is treated as `Rail`.
    Control lines named after a rail (`VBUS_EN`, `PWR_FAIL`, `BAT_DET`) stay
-   signals. To use other class names, rename your classes or edit
-   `powerWidth` in `router.py`.
+   signals. If your power classes have other names, say which ones with the
+   `powerClasses` knob instead of renaming them, e.g.
+   `--knob powerClasses=PWR=Power,VREF=Rail`.
 7. **Keep-out areas** you have drawn (board-level or inside footprints) are
-   obeyed.
+   obeyed. So are openings in the solder mask drawn on `F.Mask`/`B.Mask`: no
+   track runs bare through one. An opening drawn in a footprint lets through
+   only the net of the pad it uncovers (a shield's solder tab: its own net, not
+   every net of the part).
 8. **Antennas:** a footprint whose reference starts with `ANT` owns its whole
    courtyard on its side of the board. No other copper goes under it, and no
    via goes through it.

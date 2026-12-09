@@ -26,8 +26,8 @@ from shapely.geometry import LineString, Point
 
 from boardModel import (B, F, INNER_KICAD, KICAD_LAYERS, LAYER_BY_NAME, LAYER_NAMES, NM, PHYSICAL, Keepout,
                         boardPlanes, detach, existingCopper, fillZones, innerPlaneFills, loadModel,
-                        planeLayersOf, polySetToShapely, readAreaTrackRules, readCourtyardClearances,
-                        readLayerNets, readSkewRules, readViaPadClearance, ripCopper)
+                        planeLayersOf, polySetToShapely, readAreaClearances, readAreaTrackRules,
+                        readCourtyardClearances, readLayerNets, readSkewRules, readViaPadClearance, ripCopper)
 from emit import addPlanes, guardMaskOpenings, runDrc, writeItem, writeRoutes
 from corridors import Corridors, splitBundles
 from flowcheck import squeezes
@@ -414,9 +414,10 @@ def powerCopper(router, model, log):
     if not router.k.fatten:
         log("power copper: class widths (fatten off)")
         return 0
-    # a net the designer put in the Rail class is a light rail (a backlight cathode, a
+    # a net the designer put in a Rail class is a light rail (a backlight cathode, a
     # reference): it keeps its class width unless a flow says it carries current
-    powerNets = {n for n in model.netClass if router.powerClass(n) and model.netClass[n] != "Rail"} \
+    powerNets = {n for n in model.netClass
+                 if router.powerClass(n) and router.classRole.get(model.netClass[n]) != "Rail"} \
         | router.flowNets
     n = router.fatten(powerNets)
     log(f"power copper: {n} tracks widened")
@@ -1233,6 +1234,24 @@ def applyAreaRules(model, druPath, log):
             + (f" (no rule area named {', '.join(missing)})" if missing else ""))
 
 
+def areaClearances(model, druPath, log):
+    """The clearances the design rules set inside rule areas, on the areas' own polygons:
+    [(area, mm, layers or None)] for Router.setLocalClearances."""
+    out = []
+    for names, mm, lname in readAreaClearances(druPath):
+        layer = LAYER_BY_NAME.get(lname) if lname else None
+        hit = [ko for ko in model.keepouts if ko.name in names]
+        for ko in hit:
+            layers = [l for l in ko.layers if layer is None or l == layer]
+            if layers:
+                out.append((ko.poly, mm, layers))
+        missing = sorted(set(names) - {ko.name for ko in hit})
+        log(f"clearance inside {', '.join(names)} (design rules): {mm:g} mm"
+            + (f" on {lname}" if lname else "")
+            + (f" (no rule area named {', '.join(missing)})" if missing else ""))
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("board")
@@ -1353,9 +1372,9 @@ def main():
     router.powerLayers = dict(POWER_LAYERS)
     courtyards = readCourtyardClearances(os.path.join(srcDir, name + ".kicad_dru"))
     if courtyards:
-        router.setCourtyardClearances(courtyards)
         log("clearance inside courtyards (design rules): "
             + ", ".join(f"{ref} {mm:g} mm" for ref, mm in sorted(courtyards.items())))
+    router.setLocalClearances(courtyards, areaClearances(model, os.path.join(srcDir, name + ".kicad_dru"), log))
     log(f"space: {router.sp.W}x{router.sp.H} cells @ {router.k.grid} mm")
     for ref, pitch, sides in router.escapeGauge():
         stuck = [s for s, (free, n) in sides.items() if free < n / 2]

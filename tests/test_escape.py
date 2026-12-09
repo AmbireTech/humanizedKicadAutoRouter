@@ -93,7 +93,7 @@ def router(withRule):
     model.planes = {}
     r = Router(model, Knobs(), lambda m: None)
     if withRule:
-        r.setCourtyardClearances({"U1": 0.08})
+        r.setLocalClearances({"U1": 0.08})
     return r, model
 
 

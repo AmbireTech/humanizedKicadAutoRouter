@@ -352,24 +352,29 @@ def copperDrawings(board):
 
 
 def maskOpenings(board):
-    """Solder mask openings drawn as graphics (a logo, a test field) on F.Mask/B.Mask: copper
-    under one is bared, so a track there bridges to whatever else the opening bares. As
-    track keep-outs on the copper layer beneath; a footprint's own drawing lets the nets of
-    its own pads through. [Keepout]"""
+    """Solder mask openings drawn as graphics (a logo, a test field, a shield's solder tab)
+    on F.Mask/B.Mask: copper under one is bared, so a track there bridges to whatever else
+    the opening bares. As track keep-outs on the copper layer beneath; a footprint's own
+    drawing lets through only the nets of its pads that the opening bares on that layer
+    (the tab's net, not every net of the part). [Keepout]"""
     out = []
-    owners = [(d, frozenset()) for d in board.GetDrawings()]
+    owners = [(d, ()) for d in board.GetDrawings()]
     for fp in board.GetFootprints():
-        nets = frozenset(str(p.GetNetname()) for p in fp.Pads() if p.GetNetname())
-        owners += [(d, nets) for d in fp.GraphicalItems()]
-    for d, nets in owners:
+        pads = [p for p in fp.Pads() if p.GetNetname()]
+        owners += [(d, pads) for d in fp.GraphicalItems()]
+    for d, pads in owners:
         for mk, kl, l in ((pcbnew.F_Mask, pcbnew.F_Cu, F), (pcbnew.B_Mask, pcbnew.B_Cu, B)):
             if not d.IsOnLayer(mk):
                 continue
             sps = pcbnew.SHAPE_POLY_SET()
             d.TransformShapeToPolygon(sps, mk, 0, pcbnew.FromMM(0.005), pcbnew.ERROR_OUTSIDE)
             shape = polySetToShapely(sps)
-            if shape is not None and not shape.is_empty:
-                out.append(Keepout(shape, [l], True, False, False, "mask opening", nets))
+            if shape is None or shape.is_empty:
+                continue
+            nets = frozenset(str(p.GetNetname()) for p in pads if p.IsOnLayer(kl)
+                             and (copper := polySetToShapely(p.GetEffectivePolygon(kl, pcbnew.ERROR_INSIDE)))
+                             is not None and copper.intersects(shape))
+            out.append(Keepout(shape, [l], True, False, False, "mask opening", nets))
     return out
 
 
@@ -535,6 +540,43 @@ def readCourtyardClearances(druPath):
 
 
 AREA_TERM = re.compile(r"A\.(?:intersectsArea|enclosedByArea|insideArea)\('([^']+)'\)")
+EITHER_AREA_TERM = re.compile(r"[AB]\.(?:intersectsArea|enclosedByArea|insideArea)\('([^']+)'\)")
+
+
+def readAreaClearances(druPath):
+    """Clearances a .kicad_dru sets inside rule areas: [(area names, mm, layer name or None)]
+    from rules whose condition names areas only, joined by || (e.g. "A.intersectsArea('J1
+    fanout') || B.intersectsArea('J1 fanout')"), optionally with "&& A.Type != 'Zone'"
+    terms, and a (constraint clearance (min X)): the tighter spacing a designer allows
+    round a fine-pitch connector. The router applies the clearance wherever either item
+    touches the area. Rules that also name classes or nets, or negate an area, are left to
+    KiCad's DRC."""
+    if not os.path.exists(druPath):
+        return []
+    with open(druPath) as f:
+        text = f.read()
+    out = []
+    for rule in re.split(r"\(rule\s", text)[1:]:
+        m = re.search(r"\(constraint\s+clearance\s+\(min\s+([\d.]+)\s*(mm|mil)?\)", rule)
+        cond = re.search(r'\(condition\s+"([^"]*)"\)', rule)
+        if not m or not cond:
+            continue
+        groups = []
+        for term in (t.strip() for t in cond.group(1).split("&&")):
+            while term.startswith("(") and term.endswith(")"):
+                term = term[1:-1].strip()
+            if re.fullmatch(r"[AB]\.Type\s*!=\s*'Zone'", term):
+                continue   # zones are poured, not routed
+            alts = [EITHER_AREA_TERM.fullmatch(a.strip()) for a in term.split("||")]
+            groups.append(alts if all(alts) else None)
+        # one group of areas: "either item in X or Y"; two would be "both in", which the
+        # router's either-item reading would loosen
+        if len(groups) != 1 or groups[0] is None:
+            continue
+        layer = re.search(r'\(layer\s+"([^"]+)"\)', rule)
+        mm = float(m.group(1)) * (0.0254 if m.group(2) == "mil" else 1.0)
+        out.append((sorted({t.group(1) for t in groups[0]}), mm, layer.group(1) if layer else None))
+    return out
 
 
 def readAreaTrackRules(druPath):

@@ -37,6 +37,9 @@ class Knobs:
     seed: int = 0                # 0: the routing order as planned; another: each connection's
                                  # place in it shaken a little (reproducibly), to try other orders
     powerWidth: dict = field(default_factory=lambda: {"Power": 0.5, "Rail": 0.3})
+    powerClasses: str = ""       # the board's own net classes that carry power, each as CLASS=Power
+                                 # or CLASS=Rail, comma-separated ("PWR=Power,VREF=Rail"); classes
+                                 # named Power and Rail always do
     fatten: bool = False         # power copper widened to the widest that fits (2 mm down to
                                  # 0.6 mm, capped by the pads it lands on), so a net's tracks
                                  # overlap into a small pour. Off: a power track keeps its class
@@ -267,7 +270,8 @@ class Router:
         self.groundPoured = model.copperLayers < 4 and not model.outlineGuessed and \
             self.k.twoLayerGround == "hybrid" and self.gnd in self.netId
         self.planeNets = (set(model.planes) or ({self.gnd} if groundPlane else set())) & set(self.netId)
-        self.hasPowerClasses = any(c in self.k.powerWidth for c in model.netClass.values())
+        self.classRole = self.powerRoles(model)   # net class -> its power width class
+        self.hasPowerClasses = any(c in self.classRole for c in model.netClass.values())
         self.rules = {n: self.ruleFor(n) for n in model.netClass}
         self.routes = {}
         self.nextRid = 1
@@ -325,7 +329,11 @@ class Router:
         # the largest clearance among the classes below the default (see clearDist)
         self.fineClearance = max((c.clearance for c in model.classes.values()
                                   if c.clearance < self.sp.defaultClearance - 1e-9), default=0.0)
-        self.courtyardRules = []   # [(courtyard, clearance)] the design rules set inside parts
+        # [(area, clearance, layers or None)] the design rules set inside parts' courtyards
+        # and rule areas, and the rule areas' as a raster: per layer and cell, the clearance
+        # a search keeps there (NaN: its class's); None without such rules (setLocalClearances)
+        self.localClearances = []
+        self.localClear = None
         self.forcedEnds = (None, None)   # pair ends a BGA escape fixes (see routePair)
         self.fronts = {}           # id(pair lead) -> [(win, mask, layer)]: room kept in front of its escapes
         self.ruleAreas = np.zeros((self.sp.H, self.sp.W), bool)   # cells within any rule area
@@ -335,13 +343,28 @@ class Router:
         self.loadFixed()
 
     # ---- setup ------------------------------------------------------------------------
+    def powerRoles(self, model):
+        """{net class: key of Knobs.powerWidth}: the classes named Power and Rail, and the
+        board's own names for them from the powerClasses knob."""
+        roles = {c: c for c in self.k.powerWidth}
+        for item in filter(None, (t.strip() for t in self.k.powerClasses.split(","))):
+            cls, _, role = item.rpartition("=")
+            cls, role = cls.strip(), role.strip()
+            if not cls or role not in self.k.powerWidth:
+                raise ValueError(f"powerClasses: {item!r} is not CLASS=" + " or CLASS=".join(self.k.powerWidth))
+            if cls not in model.classes:
+                self.log(f"WARNING: powerClasses names {cls!r}, which is not a net class of this board")
+            roles[cls] = role
+        return roles
+
     def powerClass(self, net):
         """The power width class of a net (a key of Knobs.powerWidth), or None for a signal.
-        A net class named Power or Rail says so; on a board without them, a net in the
-        default class whose name is a rail's is routed as a Rail."""
+        A net class named Power or Rail says so, as does a class the powerClasses knob names;
+        on a board without any of them, a net in the default class whose name is a rail's is
+        routed as a Rail."""
         cls = self.m.netClass.get(net, "Default")
-        if cls in self.k.powerWidth:
-            return cls
+        if cls in self.classRole:
+            return self.classRole[cls]
         if cls == "Default" and not self.hasPowerClasses and net not in self.planeNets \
                 and (railByName(net) or (GROUND_NAME.search(net) and not RAIL_CONTROL.search(net))):
             return "Rail"
@@ -793,11 +816,27 @@ class Router:
             need += max(sp.defaultClearance - clearance, self.fineClearance - clearance, 0.0)
         d = sp.foreignDist(nid, layer, win, fixedOnly=fixedOnly, nets=nets, need=need,
                            only="coarse" if clearance < sp.defaultClearance - 1e-9 else None)
-        if clearance >= sp.defaultClearance - 1e-9:
+        if clearance < sp.defaultClearance - 1e-9:
+            fine = sp.foreignDist(nid, layer, win, fixedOnly=fixedOnly, nets=nets, only="fine", need=need)
+            d = np.minimum(d - (sp.defaultClearance - clearance),
+                           fine - max(self.fineClearance - clearance, 0.0))
+        return self.localDist(d, nid, layer, win, clearance, fixedOnly, nets, need)
+
+    def localDist(self, d, nid, layer, win, clearance, fixedOnly, nets, need):
+        """clearDist's distances where the design rules set a clearance of their own in a rule
+        area: there it holds to all copper, whatever its class, so a cell's distance reads
+        as if the search's class asked for it. A via (layer None) keeps its class's."""
+        if self.localClear is None or layer is None:
             return d
-        fine = sp.foreignDist(nid, layer, win, fixedOnly=fixedOnly, nets=nets, only="fine", need=need)
-        return np.minimum(d - (sp.defaultClearance - clearance),
-                          fine - max(self.fineClearance - clearance, 0.0))
+        i0, j0, i1, j1 = win
+        lc = self.localClear[layer, i0:i1, j0:j1]
+        inside = ~np.isnan(lc)
+        if not inside.any():
+            return d
+        if need is not None:
+            need += max(float(np.max(lc[inside])) - clearance, 0.0)
+        raw = self.sp.foreignDist(nid, layer, win, fixedOnly=fixedOnly, nets=nets, need=need)
+        return np.where(inside, raw + (clearance - np.nan_to_num(lc)), d).astype(np.float32)
 
     def buildCost(self, conn, rule, win, layers, srcItems, dstItems, negotiate, extraMargin,
                   ownNets=None, ownPads=None):
@@ -1451,12 +1490,34 @@ class Router:
         return self.sp.violations(it.net, it.layers, it.geom, it.clearance, isVia=it.kind == "via",
                                   drill=it.drill, holeToHole=self.m.minHoleToHole,
                                   holeClearance=self.m.minHoleClearance, ignore=ignore,
-                                  local=self.courtyardRules)
+                                  local=self.localClearances)
 
-    def setCourtyardClearances(self, rules):
-        """{ref: mm} from the design rules: the clearance inside those parts' courtyards."""
-        self.courtyardRules = [(self.m.footprints[ref].courtyard, mm) for ref, mm in rules.items()
-                               if ref in self.m.footprints and self.m.footprints[ref].courtyard is not None]
+    LOCAL_EDGE_MM = 1.0   # the search keeps a local clearance this far inside the board edge's
+
+    def setLocalClearances(self, courtyards, areas=()):
+        """The clearances the design rules set inside some parts' courtyards ({ref: mm}) and
+        inside rule areas ([(area, mm, layers or None)]), in place of the net classes'. The
+        exact check applies both. The search applies the rule areas' only: their rules are
+        read only when they name nothing but the areas (readAreaClearances), while a
+        courtyard's is read from any rule that names it, a class's or a negated one too.
+        The search keeps the board edge's clearance (it measures the edge as copper)."""
+        self.localClearances = [(self.m.footprints[ref].courtyard, mm, None) for ref, mm in courtyards.items()
+                                if ref in self.m.footprints and self.m.footprints[ref].courtyard is not None]
+        self.localClearances += list(areas)
+        if not areas:
+            self.localClear = None
+            return
+        sp = self.sp
+        inner = self.m.outline.buffer(-(self.m.edgeClearance + self.LOCAL_EDGE_MM))
+        self.localClear = np.full((sp.L, sp.H, sp.W), np.nan, np.float32)
+        for area, mm, layers in areas:
+            clipped = area.intersection(inner)
+            if clipped.is_empty:
+                continue
+            (i0, j0, i1, j1), mask = sp.rasterMask(clipped)
+            for l in (layers if layers is not None else range(sp.L)):
+                sub = self.localClear[l, i0:i1, j0:j1]
+                sub[mask] = np.fmin(sub[mask], mm)
 
     @staticmethod
     def octilinear(p, q):
@@ -3035,7 +3096,7 @@ class Router:
                 w = rule.narrow
                 lane = LineString([e0, e1]).buffer(w / 2, cap_style=2)
                 free = not self.sp.violations(self.netId[p.net], (layer,), lane, rule.clearance,
-                                              local=self.courtyardRules)
+                                              local=self.localClearances)
                 if free:
                     win, mask = self.sp.segMask(e0, e1, w / 2)
                     if mask.size:

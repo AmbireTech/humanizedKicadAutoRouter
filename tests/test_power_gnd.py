@@ -12,6 +12,10 @@ only with the fatten knob, never past the 2 mm pads.
 Ground: under fanoutParts "none", a ground pad the pour misses is listed for the
 designer and nothing is drawn (gndRepair "report", the default). With gndRepair "join"
 the old repair runs. An unknown gndRepair value is refused before routing.
+
+Power class names: a board whose power class is called PWR routes it as a signal, unless
+the powerClasses knob says PWR=Power. A malformed value is refused; a class the board does
+not have is warned about.
 """
 import json
 import os
@@ -153,6 +157,26 @@ if __name__ == "__main__":
     finally:
         run.repairUnreached = real
     check(Knobs().gndRepair == "report" and Knobs().fatten is False, "defaults: report, fatten off")
+    # a board whose power class has another name: a signal unless powerClasses names it
+    PRO = json.loads(json.dumps(PRO).replace('"Power"', '"PWR"'))
+    path = os.path.join(tempfile.mkdtemp(), "c.kicad_pcb")
+    model = loadModel(build(path), path.replace(".kicad_pcb", ".kicad_pro"))
+    model.planes = {}
+    plain = Router(model, Knobs(), lambda m: None)
+    check(plain.powerClass("P") is None and abs(plain.rules["P"].narrow - 0.5) < 1e-9,
+          "power classes: a class named PWR is a signal by default (keeps its own 0.5 mm, never necks)")
+    named = Router(model, Knobs(powerClasses="PWR=Power"), lambda m: None)
+    check(named.powerClass("P") == "Power" and named.rules["P"].narrow < 0.5,
+          f"power classes: PWR=Power routes P as power, necking at small pins ({named.rules['P']})")
+    for bad in ("PWR=Supply", "PWR", "=Power"):
+        try:
+            Router(model, Knobs(powerClasses=bad), lambda m: None)
+            check(False, f"power classes: {bad!r} is refused")
+        except ValueError as e:
+            check("powerClasses" in str(e), f"power classes: {bad!r} is refused ({e})")
+    lines = []
+    Router(model, Knobs(powerClasses="PWR=Power, HV=Rail"), lines.append)
+    check(any("'HV'" in s for s in lines), "power classes: a name the board has no class for is warned about")
     path = os.path.join(tempfile.mkdtemp(), "k.kicad_pcb")
     build(path)
     out = subprocess.run([sys.executable, os.path.join(os.path.dirname(HERE), "run.py"), path,
